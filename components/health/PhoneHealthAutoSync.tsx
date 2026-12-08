@@ -19,7 +19,7 @@ export default function PhoneHealthAutoSync({ userId }: { userId: string }) {
       if (running || document.visibilityState !== 'visible') return
       const ph = await import('@/lib/health/phone-health')
       if (!ph.nativePlatform() || !ph.isAutoSyncDue()) return
-      if (!ph.isPhoneHealthEnabled() && !ph.isUsageSleepEnabled()) return
+      if (!(await ph.anySourceEnabled())) return
       running = true
       try {
         const res = await ph.syncPhoneHealth(createClient(), userId)

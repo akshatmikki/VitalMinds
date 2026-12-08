@@ -9,6 +9,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         // App-local plugins must be registered before super.onCreate().
         registerPlugin(PhoneUsagePlugin.class);
+        registerPlugin(ActivityTrackerPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

@@ -1,5 +1,6 @@
 import Groq from 'groq-sdk'
 import { calcWellnessScore, calcBMI } from '@/lib/health/calculations'
+import { analyzeWellbeing, formatMinutes } from '@/lib/health/wellbeing'
 
 const client = new Groq({ apiKey: process.env.GROQ_API_KEY })
 
@@ -54,6 +55,14 @@ type HealthContext = {
     heart_rate_avg?: number | null
     active_calories?: number | null
     sleep_source?: string | null
+    active_minutes?: number | null
+    hourly_steps?: number[] | null
+    screen_time_min?: number | null
+    unlocks?: number | null
+    pickups?: number | null
+    night_screen_min?: number | null
+    first_use_min?: number | null
+    app_usage?: { apps?: Array<{ label: string; category: string; min: number }>; categories?: Record<string, number> } | null
   }>
   habits: Array<{ id: string; name: string }>
   completedHabitIds: string[]
@@ -112,6 +121,13 @@ Each option under 6 words.`,
     const bmi = calcBMI(todayMetrics.weight_kg, profile.height_cm)
     const completedCount = healthContext.completedHabitIds.length
     const totalHabits = healthContext.habits.length
+    const wellbeing = analyzeWellbeing(healthContext.healthMetrics)
+    const topApps = todayMetrics.app_usage?.apps?.slice(0, 3).map(a => `${a.label} ${formatMinutes(a.min)}`).join(', ')
+    const phoneUsage = todayMetrics.screen_time_min != null ? `
+- Phone use (most recent day): ${formatMinutes(todayMetrics.screen_time_min)} screen time, ${todayMetrics.unlocks ?? '?'} unlocks${todayMetrics.night_screen_min ? `, ${formatMinutes(todayMetrics.night_screen_min)} after 11pm` : ''}${topApps ? ` (top apps: ${topApps})` : ''}` : ''
+    const wellbeingSummary = wellbeing.overall != null ? `
+- Wellbeing analysis: overall ${wellbeing.overall}/100 (activity ${wellbeing.activity ?? 'n/a'}, sleep ${wellbeing.sleep ?? 'n/a'}, digital balance ${wellbeing.digital ?? 'n/a'})${wellbeing.insights.length ? `
+- Patterns noticed: ${wellbeing.insights.slice(0, 5).map(i => `${i.title} — ${i.detail}`).join(' | ')}` : ''}` : ''
     const completedNames = healthContext.habits
       .filter(h => healthContext.completedHabitIds.includes(h.id))
       .map(h => h.name)
@@ -124,7 +140,8 @@ Recent health data (last 7 days):
 - Most recent steps: ${todayMetrics.steps != null ? todayMetrics.steps.toLocaleString() : 'not logged'}${todayMetrics.distance_m != null ? `
 - Walking distance: ${(todayMetrics.distance_m / 1000).toFixed(1)} km` : ''}${todayMetrics.active_calories != null ? `
 - Active calories: ${todayMetrics.active_calories} kcal` : ''}${todayMetrics.heart_rate_avg != null ? `
-- Average heart rate: ${todayMetrics.heart_rate_avg} bpm` : ''}
+- Average heart rate: ${todayMetrics.heart_rate_avg} bpm` : ''}${todayMetrics.active_minutes != null ? `
+- Active minutes: ${todayMetrics.active_minutes}` : ''}${phoneUsage}${wellbeingSummary}
 - 7-day steps: ${healthContext.healthMetrics.map(m => m.steps ?? '–').join(', ')} (newest first)
 - 7-day sleep hours: ${healthContext.healthMetrics.map(m => m.sleep_hours ?? '–').join(', ')} (newest first)
 - Most recent water: ${todayMetrics.water_ml != null ? `${todayMetrics.water_ml}ml` : 'not logged'}

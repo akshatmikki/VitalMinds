@@ -22,11 +22,22 @@ export default function PrivacyPage() {
         showing you your own wellness insights.
       </p>
 
-      <h2 className="text-lg font-semibold pt-2">Phone usage (Android, optional)</h2>
+      <h2 className="text-lg font-semibold pt-2">Step &amp; activity tracking (Android, optional)</h2>
       <p>
-        If you turn on &ldquo;Sleep from phone usage&rdquo;, VitalMind reads when your screen turned on and off
-        overnight to estimate how long you slept. It does not read which apps you used, your
-        messages, or any content. Only the resulting sleep estimate (in hours) is saved.
+        If you turn on &ldquo;Step &amp; activity tracking&rdquo;, VitalMind counts your steps with your phone&apos;s
+        built-in step sensor (the &ldquo;Physical activity&rdquo; permission), in the background, and shows
+        today&apos;s count in a notification. It does not use your location for this. Step counts are kept on
+        your phone in 15-minute totals; daily totals, steps per hour, active minutes and estimated distance
+        and calories are saved to your account.
+      </p>
+
+      <h2 className="text-lg font-semibold pt-2">Screen time &amp; sleep (Android, optional)</h2>
+      <p>
+        If you turn on &ldquo;Screen time &amp; sleep&rdquo; and grant Usage access, VitalMind reads when your screen
+        turned on and off, how often you unlocked your phone, and how long each app was open, to estimate
+        sleep and show your screen-time patterns. It never reads what you do inside apps, your messages,
+        notifications or any content. Only daily totals are saved: screen time, unlocks, late-night use,
+        and the names, categories and minutes of your most-used apps.
       </p>
 
       <h2 className="text-lg font-semibold pt-2">AI features</h2>

@@ -1,5 +1,5 @@
 'use client'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { useRouter } from 'next/navigation'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts'
@@ -11,6 +11,7 @@ import FoodCamera from '@/components/health/FoodCamera'
 import WearableConnect from '@/components/health/WearableConnect'
 import PhoneHealthConnect from '@/components/health/PhoneHealthConnect'
 import WalkTracker, { type WalkSession } from '@/components/health/WalkTracker'
+import WellbeingInsights from '@/components/health/WellbeingInsights'
 
 const FIELDS = [
   { key: 'sleep_hours',   label: 'Sleep',        unit: 'hrs',   emoji: '😴', step: '0.5', min: '0',  max: '24',     placeholder: '7.5'  },
@@ -69,6 +70,15 @@ export default function HealthClient({ userId, todayMetrics, history, wellnessSc
 
   const supabase = createClient()
   const router   = useRouter()
+
+  // Phone-synced rows are keyed by the phone's local date, while the server
+  // picks "today" in UTC — prefer the local-date row once mounted.
+  const [phoneToday, setPhoneToday] = useState<any>(todayMetrics)
+  useEffect(() => {
+    const d = new Date()
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    setPhoneToday(history.find((r: any) => r.date === key) ?? todayMetrics)
+  }, [history, todayMetrics])
 
   async function save() {
     setSaving(true)
@@ -130,7 +140,7 @@ export default function HealthClient({ userId, todayMetrics, history, wellnessSc
       <div className="mb-6">
         <PhoneHealthConnect
           userId={userId}
-          todayMetrics={todayMetrics}
+          todayMetrics={phoneToday}
           fallback={
             <WearableConnect
               connected={wearableConnected}
@@ -139,6 +149,11 @@ export default function HealthClient({ userId, todayMetrics, history, wellnessSc
             />
           }
         />
+      </div>
+
+      {/* Activity, sleep & screen-time analysis */}
+      <div className="mb-6">
+        <WellbeingInsights history={history} />
       </div>
 
       {/* Wellness score card */}
