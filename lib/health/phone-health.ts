@@ -1,4 +1,10 @@
 // Automatic tracking from the phone itself, inside the native app only:
+//  - Android: VitalMind's own pedometer (ActivityTrackerPlugin.java +
+//    StepTrackerService.java) — counts steps in the background from the
+//    phone's step-counter chip, like a fitness app, with 15-minute timing and
+//    active minutes. Distance and calories are estimated from height/weight.
+//  - Android: digital wellbeing from Usage access (PhoneUsagePlugin.java) —
+//    screen time, unlocks, late-night use, time per app / category.
 //  - Health Connect (Android) / Apple Health (iOS) via @capgo/capacitor-health:
 //    steps, walking distance, active calories, sleep, heart rate, weight.
 //  - Android only: sleep estimated from screen on/off history (the native
@@ -11,12 +17,44 @@ import { Capacitor, registerPlugin } from '@capacitor/core'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
 type ScreenEvent = { t: number; on: boolean }
+export type AppUsage = { label: string; category: string; min: number; launches: number }
+export type UsageDay = {
+  date: string
+  screenMin: number
+  nightMin: number
+  unlocks: number
+  pickups: number
+  firstUseMin?: number
+  apps: AppUsage[]
+  categories: Record<string, number>
+}
 type PhoneUsagePlugin = {
   checkAccess(): Promise<{ supported: boolean; granted: boolean }>
   openAccessSettings(): Promise<void>
   getScreenEvents(opts: { startMs: number; endMs: number }): Promise<{ events: ScreenEvent[] }>
+  getUsageSummary(opts: { days: number }): Promise<{ days: UsageDay[] }>
 }
 const PhoneUsage = registerPlugin<PhoneUsagePlugin>('PhoneUsage')
+
+export type TrackerStatus = {
+  supported: boolean
+  permission: 'granted' | 'prompt'
+  notifications: boolean
+  tracking: boolean
+  batteryUnrestricted: boolean
+  todaySteps: number
+  denied?: boolean
+}
+type StepDay = { date: string; steps: number; activeMinutes: number; quarters: number[] }
+type ActivityTrackerPlugin = {
+  status(): Promise<TrackerStatus>
+  startTracking(opts?: { skipNotifications?: boolean }): Promise<TrackerStatus>
+  stopTracking(): Promise<TrackerStatus>
+  getHistory(opts: { days: number }): Promise<{ days: StepDay[] }>
+  openAppSettings(): Promise<void>
+  openBatterySettings(): Promise<void>
+}
+const ActivityTracker = registerPlugin<ActivityTrackerPlugin>('ActivityTracker')
 
 const READ_TYPES = ['steps', 'distance', 'calories', 'sleep', 'heartRate', 'weight'] as const
 
@@ -108,12 +146,21 @@ export async function openHealthSettings() {
 
 type DayMetrics = {
   steps?: number
+  step_source?: 'health' | 'phone'
   distance_m?: number
   active_calories?: number
   heart_rate_avg?: number
   weight_kg?: number
   sleep_hours?: number
   sleep_source?: 'health' | 'phone_usage'
+  active_minutes?: number
+  hourly_steps?: number[]
+  screen_time_min?: number
+  unlocks?: number
+  pickups?: number
+  night_screen_min?: number
+  first_use_min?: number
+  app_usage?: { apps: AppUsage[]; categories: Record<string, number> }
 }
 
 async function readHealthStore(days: number): Promise<Record<string, DayMetrics>> {
@@ -127,7 +174,12 @@ async function readHealthStore(days: number): Promise<Record<string, DayMetrics>
   const sum = async (dataType: 'steps' | 'distance' | 'calories', field: 'steps' | 'distance_m' | 'active_calories') => {
     try {
       const { samples } = await Health.queryAggregated({ ...range, dataType, bucket: 'day', aggregation: 'sum' })
-      for (const s of samples) if (s.value > 0) day(s.startDate)[field] = Math.round(s.value)
+      for (const s of samples) {
+        if (s.value <= 0) continue
+        const d = day(s.startDate)
+        d[field] = Math.round(s.value)
+        if (field === 'steps') d.step_source = 'health'
+      }
     } catch {}
   }
   const avg = async (dataType: 'heartRate' | 'weight', field: 'heart_rate_avg' | 'weight_kg') => {
@@ -200,6 +252,49 @@ function sleepHoursByWakeDate(samples: Array<{ startDate: string; endDate: strin
   return byDate
 }
 
+// ── VitalMind's own step tracker (Android) ────────────────────────────────
+export async function getTrackerStatus(): Promise<TrackerStatus | null> {
+  if (nativePlatform() !== 'android') return null
+  try { return await ActivityTracker.status() } catch { return null }
+}
+
+/** Asks for Physical activity (+ notification) permission and starts background counting. */
+export async function startStepTracking(): Promise<TrackerStatus> {
+  return ActivityTracker.startTracking()
+}
+
+export async function stopStepTracking(): Promise<TrackerStatus> {
+  return ActivityTracker.stopTracking()
+}
+
+export async function openAppPermissionSettings() {
+  await ActivityTracker.openAppSettings().catch(() => {})
+}
+
+export async function openBatterySettings() {
+  await ActivityTracker.openBatterySettings().catch(() => {})
+}
+
+async function readStepTracker(days: number): Promise<Record<string, StepDay>> {
+  const { days: list } = await ActivityTracker.getHistory({ days })
+  return Object.fromEntries(list.map(d => [d.date, d]))
+}
+
+function hourlyFromQuarters(q: number[]): number[] {
+  const out = new Array(24).fill(0)
+  q.forEach((v, i) => { out[Math.floor(i / 4)] += v })
+  return out
+}
+
+// Rough walking estimates when no health store supplies them: stride ≈ 41.5%
+// of height, ≈ 0.04 kcal per step for a 70 kg person, scaled by weight.
+function strideMeters(heightCm: number | null) {
+  return heightCm && heightCm > 100 && heightCm < 250 ? (heightCm * 0.415) / 100 : 0.762
+}
+function stepCalories(steps: number, weightKg: number | null) {
+  return Math.round(steps * 0.04 * ((weightKg && weightKg > 25 ? weightKg : 70) / 70))
+}
+
 // ── Sleep from phone usage (Android) ──────────────────────────────────────
 export async function checkUsageAccess(): Promise<{ supported: boolean; granted: boolean }> {
   if (nativePlatform() !== 'android') return { supported: false, granted: false }
@@ -214,7 +309,43 @@ export function setUsageSleepEnabled(on: boolean) {
   setFlag(KEY_USAGE_SLEEP_ON, on)
 }
 
-async function estimateSleepFromScreen(days: number): Promise<Record<string, number>> {
+/** Screen time, unlocks, late-night use and per-app time for the last `days` days (needs Usage access). */
+export async function readUsageSummary(days: number): Promise<UsageDay[]> {
+  const { days: list } = await PhoneUsage.getUsageSummary({ days })
+  return list
+}
+
+// 15-minute stretches with real walking (>= 40 steps) can't be sleep, even
+// if the screen stayed off — e.g. out at night with the phone in a pocket.
+const AWAKE_QUARTER_STEPS = 40
+
+function walkingIntervals(steps: Record<string, StepDay>): Interval[] {
+  const out: Interval[] = []
+  for (const d of Object.values(steps)) {
+    const [y, m, day] = d.date.split('-').map(Number)
+    const midnight = new Date(y, m - 1, day).getTime()
+    d.quarters.forEach((v, i) => {
+      if (v >= AWAKE_QUARTER_STEPS) out.push([midnight + i * 900_000, midnight + (i + 1) * 900_000])
+    })
+  }
+  return mergeIntervals(out)
+}
+
+function subtractIntervals(base: Interval[], cut: Interval[]): Interval[] {
+  let result = base
+  for (const [c0, c1] of cut) {
+    const next: Interval[] = []
+    for (const [a, b] of result) {
+      if (c1 <= a || c0 >= b) { next.push([a, b]); continue }
+      if (c0 > a) next.push([a, c0])
+      if (c1 < b) next.push([c1, b])
+    }
+    result = next
+  }
+  return result
+}
+
+async function estimateSleepFromScreen(days: number, steps: Record<string, StepDay> = {}): Promise<Record<string, number>> {
   const firstWake = startOfLocalDay(days - 1)
   const rangeStart = firstWake.getTime() - (24 - NIGHT_START_HOUR) * 3_600_000
   const now = Date.now()
@@ -232,7 +363,7 @@ async function estimateSleepFromScreen(days: number): Promise<Record<string, num
   if (offSince != null) off.push([offSince, now])
 
   // Quick night-time phone checks don't end a night's sleep.
-  const merged = mergeIntervals(off, MAX_BLIP_MS)
+  const merged = subtractIntervals(mergeIntervals(off, MAX_BLIP_MS), walkingIntervals(steps))
 
   const out: Record<string, number> = {}
   for (let i = days - 1; i >= 0; i--) {
@@ -254,24 +385,70 @@ async function estimateSleepFromScreen(days: number): Promise<Record<string, num
 }
 
 // ── Sync into Supabase ────────────────────────────────────────────────────
+// Column groups, newest migration first: if a migration hasn't been applied
+// yet, the sync retries with only the columns that already exist.
+const COLUMNS_015 = ['distance_m', 'active_calories', 'heart_rate_avg', 'sleep_source', 'synced_at']
+const COLUMNS_016 = ['active_minutes', 'step_source', 'hourly_steps', 'screen_time_min', 'unlocks', 'pickups', 'night_screen_min', 'first_use_min', 'app_usage']
 const CORE_FIELDS = ['steps', 'sleep_hours', 'weight_kg'] as const
 
 export type SyncResult = { days: number; today: DayMetrics | null }
 
+/** True if any automatic source is switched on (for the background auto-sync). */
+export async function anySourceEnabled() {
+  if (!nativePlatform()) return false
+  if (isPhoneHealthEnabled() || isUsageSleepEnabled()) return true
+  return !!(await getTrackerStatus())?.tracking
+}
+
 export async function syncPhoneHealth(supabase: SupabaseClient, userId: string, days = SYNC_DAYS): Promise<SyncResult> {
   const healthOn = isPhoneHealthEnabled()
   const usageOn = isUsageSleepEnabled() && nativePlatform() === 'android'
-  if (!nativePlatform() || (!healthOn && !usageOn)) return { days: 0, today: null }
+  const trackerOn = !!(await getTrackerStatus())?.tracking
+  if (!nativePlatform() || (!healthOn && !usageOn && !trackerOn)) return { days: 0, today: null }
 
   const byDate: Record<string, DayMetrics> = healthOn ? await readHealthStore(days) : {}
 
+  // Built-in pedometer. Health Connect apps often read the same chip, so take
+  // the larger count instead of adding them up.
+  let stepDays: Record<string, StepDay> = {}
+  if (trackerOn) {
+    try { stepDays = await readStepTracker(days) } catch {}
+    const needsBody = Object.values(stepDays).some(d => d.steps > 0)
+    const body = needsBody ? await bodyStats(supabase, userId) : { heightCm: null, weightKg: null }
+    for (const [date, sd] of Object.entries(stepDays)) {
+      if (sd.steps <= 0) continue
+      const d = (byDate[date] ??= {})
+      d.hourly_steps = hourlyFromQuarters(sd.quarters)
+      d.active_minutes = sd.activeMinutes
+      if (d.steps == null || sd.steps > d.steps) {
+        d.steps = sd.steps
+        d.step_source = 'phone'
+      }
+      d.distance_m ??= Math.round(d.steps * strideMeters(body.heightCm))
+      d.active_calories ??= stepCalories(d.steps, d.weight_kg ?? body.weightKg)
+    }
+  }
+
   if (usageOn) {
     try {
-      const estimates = await estimateSleepFromScreen(days)
+      const estimates = await estimateSleepFromScreen(days, stepDays)
       for (const [date, hours] of Object.entries(estimates)) {
         const d = (byDate[date] ??= {})
         // A real sleep tracker beats a screen-off guess.
         if (d.sleep_hours == null) Object.assign(d, { sleep_hours: hours, sleep_source: 'phone_usage' as const })
+      }
+    } catch {}
+    try {
+      for (const u of await readUsageSummary(Math.min(days, 10))) {
+        if (u.screenMin <= 0 && u.unlocks <= 0) continue
+        Object.assign((byDate[u.date] ??= {}), {
+          screen_time_min: u.screenMin,
+          unlocks: u.unlocks,
+          pickups: u.pickups,
+          night_screen_min: u.nightMin,
+          first_use_min: u.firstUseMin,
+          app_usage: { apps: u.apps.slice(0, 8), categories: u.categories },
+        })
       }
     } catch {}
   }
@@ -279,35 +456,49 @@ export async function syncPhoneHealth(supabase: SupabaseClient, userId: string, 
   const dates = Object.keys(byDate).filter(d => Object.keys(byDate[d]).length)
   if (!dates.length) { markSynced(); return { days: 0, today: null } }
 
-  // Never overwrite sleep the user typed in themselves (sleep_source null).
   const { data: existing } = await supabase
     .from('health_metrics').select('*').eq('user_id', userId).in('date', dates)
   const existingByDate = Object.fromEntries((existing ?? []).map((r: any) => [r.date, r]))
 
-  let extendedColumns = true
+  // Most complete column set first; drop a migration's columns if it isn't applied.
+  const levels = [[...CORE_FIELDS, ...COLUMNS_015, ...COLUMNS_016], [...CORE_FIELDS, ...COLUMNS_015], [...CORE_FIELDS]]
+  let level = 0
   for (const date of dates) {
-    const m = { ...byDate[date] }
+    const m: Record<string, any> = { ...byDate[date] }
     const prev = existingByDate[date]
+    // Never overwrite sleep the user typed in themselves (sleep_source null).
     if (prev?.sleep_hours != null && prev.sleep_source == null) { delete m.sleep_hours; delete m.sleep_source }
-
-    const row: Record<string, any> = { user_id: userId, date, ...m, synced_at: new Date().toISOString() }
-    let { error } = await supabase.from('health_metrics').upsert(
-      extendedColumns ? row : pick(row), { onConflict: 'user_id,date' })
-    // Migration 015 not applied yet — fall back to the original columns.
-    if (error && extendedColumns && /column|schema cache/i.test(error.message)) {
-      extendedColumns = false
-      ;({ error } = await supabase.from('health_metrics').upsert(pick(row), { onConflict: 'user_id,date' }))
+    // Keep a higher hand-typed step count (e.g. a walk without the phone).
+    if (m.steps != null && prev?.steps != null && prev.step_source == null && prev.steps > m.steps) {
+      delete m.steps; delete m.step_source
     }
-    if (error) throw new Error(error.message)
+
+    const row: Record<string, any> = { ...m, synced_at: new Date().toISOString() }
+    for (;;) {
+      const { error } = await supabase.from('health_metrics').upsert(
+        { user_id: userId, date, ...pick(row, levels[level]) }, { onConflict: 'user_id,date' })
+      if (!error) break
+      if (level < levels.length - 1 && /column|schema cache/i.test(error.message)) { level++; continue }
+      throw new Error(error.message)
+    }
   }
 
   markSynced()
   return { days: dates.length, today: byDate[localDateKey(new Date())] ?? null }
 }
 
-function pick(row: Record<string, any>) {
-  const out: Record<string, any> = { user_id: row.user_id, date: row.date }
-  for (const f of CORE_FIELDS) if (row[f] != null) out[f] = row[f]
+async function bodyStats(supabase: SupabaseClient, userId: string) {
+  const [{ data: profile }, { data: w }] = await Promise.all([
+    supabase.from('profiles').select('height_cm').eq('id', userId).single(),
+    supabase.from('health_metrics').select('weight_kg').eq('user_id', userId)
+      .not('weight_kg', 'is', null).order('date', { ascending: false }).limit(1),
+  ])
+  return { heightCm: (profile as any)?.height_cm ?? null, weightKg: (w as any)?.[0]?.weight_kg ?? null }
+}
+
+function pick(row: Record<string, any>, fields: readonly string[]) {
+  const out: Record<string, any> = {}
+  for (const f of fields) if (row[f] != null) out[f] = row[f]
   return out
 }
 
