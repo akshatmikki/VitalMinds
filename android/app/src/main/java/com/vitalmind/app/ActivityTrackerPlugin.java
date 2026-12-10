@@ -102,6 +102,7 @@ public class ActivityTrackerPlugin extends Plugin {
         store.setTrackingEnabled(false);
         store.maybePersist(true);
         StepTrackerService.stop(getContext());
+        ActivitySensing.unregister(getContext());
         call.resolve(statusObject());
     }
 
@@ -119,10 +120,51 @@ public class ActivityTrackerPlugin extends Plugin {
         JSObject ret = new JSObject();
         try {
             ret.put("days", new JSArray(history.toString()));
+            ret.put("sleepSegments", new JSArray(store.sleepSegments().toString()));
         } catch (Exception e) {
             ret.put("days", new JSArray());
+            ret.put("sleepSegments", new JSArray());
         }
+        ret.put("currentActivity", store.currentActivity());
         call.resolve(ret);
+    }
+
+    /** Background upload settings: { url, token, userId, screenTime }. */
+    @PluginMethod
+    public void setSyncConfig(PluginCall call) {
+        String url = call.getString("url");
+        String token = call.getString("token");
+        String userId = call.getString("userId");
+        if (url == null || token == null || userId == null) {
+            call.reject("url, token and userId are required");
+            return;
+        }
+        BackgroundSync.configure(getContext(), url, token, userId, call.getBoolean("screenTime", false));
+        BackgroundSync.runAsync(getContext(), true);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setSyncScreenTime(PluginCall call) {
+        BackgroundSync.setScreenTime(getContext(), call.getBoolean("on", false));
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void getSyncConfig(PluginCall call) {
+        android.content.SharedPreferences p = BackgroundSync.prefs(getContext());
+        JSObject ret = new JSObject();
+        ret.put("userId", p.getString("userId", null));
+        ret.put("configured", p.getString("token", null) != null);
+        ret.put("screenTime", p.getBoolean("screenTime", false));
+        ret.put("lastSync", p.getLong("lastSync", 0));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void clearSyncConfig(PluginCall call) {
+        BackgroundSync.clear(getContext());
+        call.resolve();
     }
 
     @PluginMethod

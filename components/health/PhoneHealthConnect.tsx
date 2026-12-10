@@ -253,8 +253,8 @@ export default function PhoneHealthConnect({ userId, todayMetrics, fallback }: P
               <p className="text-sm font-semibold text-warm-800">Step &amp; activity tracking</p>
               <p className="text-[11px] text-warm-400 leading-relaxed">
                 {trackingOn
-                  ? `Counting in the background · ${tracker.todaySteps.toLocaleString()} steps today. No other app needed.`
-                  : 'VitalMind counts your steps, walking distance, calories and active minutes all day using your phone’s motion sensor — like a fitness band. Uses almost no battery.'}
+                  ? `Counting in the background · ${tracker.todaySteps.toLocaleString()} steps today. Detects walking, running, cycling and sleep, and syncs automatically even when the app is closed.`
+                  : 'VitalMind counts your steps, distance, calories and active minutes all day, detects walking, running, cycling, travel and sleep with your phone’s sensors — like a fitness band. Uses almost no battery.'}
               </p>
             </div>
             {busy === 'tracker'
@@ -306,6 +306,9 @@ export default function PhoneHealthConnect({ userId, todayMetrics, fallback }: P
       )}
       {todayMetrics?.sleep_source === 'phone_usage' && (
         <p className="text-[10px] text-warm-400 mt-2">Sleep estimated from screen usage.</p>
+      )}
+      {todayMetrics?.sleep_source === 'phone_sensors' && (
+        <p className="text-[10px] text-warm-400 mt-2">Sleep detected by your phone&apos;s motion and light sensors.</p>
       )}
 
       {error && <p className="text-xs text-coral-600 mt-3">{error}</p>}

@@ -36,6 +36,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21' # @capacitor/android 8.x requires sourceCompatibility 21
+          cache: gradle # reuse downloaded dependencies between runs (much faster builds)
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -47,11 +48,26 @@ jobs:
       - name: Sync Capacitor native project
         run: npx cap sync android
 
+      # Fixed signing key so the APK's SHA-1 matches the Android OAuth client
+      # registered for native Google Sign-In. Add the repo secret
+      # DEBUG_KEYSTORE_BASE64 (base64 of android/app/vitalmind-debug.keystore);
+      # without it the build still works but signs with a random debug key.
+      - name: Restore debug signing key
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > android/app/vitalmind-debug.keystore
+            echo "Using the fixed VitalMind debug key"
+          else
+            echo "::warning::DEBUG_KEYSTORE_BASE64 secret not set: APK is signed with a random key, so native Google Sign-In won't work in it"
+          fi
+
       - name: Build debug APK
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --build-cache --parallel
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

@@ -60,6 +60,8 @@ export default function Sidebar({ profile, totalXP = 0 }: { profile: any; totalX
   const supabase = createClient()
 
   async function signOut() {
+    // Stop the phone uploading this account's data in the background.
+    await import('@/lib/health/phone-health').then(m => m.stopBackgroundSync()).catch(() => {})
     await supabase.auth.signOut()
     router.push('/login')
     router.refresh()

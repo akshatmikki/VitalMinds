@@ -45,12 +45,18 @@ export type TrackerStatus = {
   todaySteps: number
   denied?: boolean
 }
-type StepDay = { date: string; steps: number; activeMinutes: number; quarters: number[] }
+export type ActivityMinutes = Partial<Record<'walking' | 'running' | 'cycling' | 'vehicle', number>>
+type StepDay = { date: string; steps: number; activeMinutes: number; quarters: number[]; activities?: ActivityMinutes }
+type SleepSegment = [number, number, number] // [startMs, endMs, status (0 = successful)]
 type ActivityTrackerPlugin = {
   status(): Promise<TrackerStatus>
   startTracking(opts?: { skipNotifications?: boolean }): Promise<TrackerStatus>
   stopTracking(): Promise<TrackerStatus>
-  getHistory(opts: { days: number }): Promise<{ days: StepDay[] }>
+  getHistory(opts: { days: number }): Promise<{ days: StepDay[]; sleepSegments?: SleepSegment[]; currentActivity?: string | null }>
+  setSyncConfig(opts: { url: string; token: string; userId: string; screenTime: boolean }): Promise<void>
+  setSyncScreenTime(opts: { on: boolean }): Promise<void>
+  getSyncConfig(): Promise<{ userId: string | null; configured: boolean; screenTime: boolean; lastSync: number }>
+  clearSyncConfig(): Promise<void>
   openAppSettings(): Promise<void>
   openBatterySettings(): Promise<void>
 }
@@ -152,7 +158,8 @@ type DayMetrics = {
   heart_rate_avg?: number
   weight_kg?: number
   sleep_hours?: number
-  sleep_source?: 'health' | 'phone_usage'
+  sleep_source?: 'health' | 'phone_sensors' | 'phone_usage'
+  activity_minutes?: ActivityMinutes
   active_minutes?: number
   hourly_steps?: number[]
   screen_time_min?: number
@@ -264,7 +271,36 @@ export async function startStepTracking(): Promise<TrackerStatus> {
 }
 
 export async function stopStepTracking(): Promise<TrackerStatus> {
+  await stopBackgroundSync()
   return ActivityTracker.stopTracking()
+}
+
+// ── Background sync while the app is closed (Android) ─────────────────────
+// The native service uploads to /api/device-sync every 30 min with its own
+// device token, so wellbeing data stays current without opening the app.
+
+/** Makes sure the phone has a sync token for the signed-in user. Best effort. */
+export async function ensureBackgroundSync(userId: string) {
+  if (nativePlatform() !== 'android') return
+  try {
+    const cfg = await ActivityTracker.getSyncConfig()
+    const screenTime = isUsageSleepEnabled()
+    if (cfg.configured && cfg.userId === userId) {
+      if (cfg.screenTime !== screenTime) await ActivityTracker.setSyncScreenTime({ on: screenTime })
+      return
+    }
+    const res = await fetch('/api/device-token', { method: 'POST' })
+    if (!res.ok) return
+    const { token } = await res.json()
+    await ActivityTracker.setSyncConfig({ url: `${window.location.origin}/api/device-sync`, token, userId, screenTime })
+  } catch {}
+}
+
+/** Stops background uploads and revokes this phone's token (tracking off / sign out). */
+export async function stopBackgroundSync() {
+  if (nativePlatform() !== 'android') return
+  try { await ActivityTracker.clearSyncConfig() } catch {}
+  try { await fetch('/api/device-token', { method: 'DELETE' }) } catch {}
 }
 
 export async function openAppPermissionSettings() {
@@ -275,9 +311,17 @@ export async function openBatterySettings() {
   await ActivityTracker.openBatterySettings().catch(() => {})
 }
 
-async function readStepTracker(days: number): Promise<Record<string, StepDay>> {
-  const { days: list } = await ActivityTracker.getHistory({ days })
-  return Object.fromEntries(list.map(d => [d.date, d]))
+async function readStepTracker(days: number): Promise<{ byDate: Record<string, StepDay>; sleep: Record<string, number> }> {
+  const { days: list, sleepSegments = [] } = await ActivityTracker.getHistory({ days })
+  // Sensor sleep (Sleep API): successful segments summed by wake-up date.
+  const sleep: Record<string, number> = {}
+  for (const [start, end, status] of sleepSegments) {
+    if (status !== 0 || end <= start) continue
+    const key = localDateKey(new Date(end))
+    sleep[key] = (sleep[key] ?? 0) + (end - start)
+  }
+  for (const k of Object.keys(sleep)) sleep[k] = Math.round((sleep[k] / 3_600_000) * 10) / 10
+  return { byDate: Object.fromEntries(list.map(d => [d.date, d])), sleep }
 }
 
 function hourlyFromQuarters(q: number[]): number[] {
@@ -307,6 +351,8 @@ export async function openUsageAccessSettings() {
 
 export function setUsageSleepEnabled(on: boolean) {
   setFlag(KEY_USAGE_SLEEP_ON, on)
+  // Include screen time in background uploads only while this is on.
+  if (nativePlatform() === 'android') ActivityTracker.setSyncScreenTime({ on }).catch(() => {})
 }
 
 /** Screen time, unlocks, late-night use and per-app time for the last `days` days (needs Usage access). */
@@ -388,6 +434,7 @@ async function estimateSleepFromScreen(days: number, steps: Record<string, StepD
 // Column groups, newest migration first: if a migration hasn't been applied
 // yet, the sync retries with only the columns that already exist.
 const COLUMNS_015 = ['distance_m', 'active_calories', 'heart_rate_avg', 'sleep_source', 'synced_at']
+const COLUMNS_018 = ['activity_minutes']
 const COLUMNS_016 = ['active_minutes', 'step_source', 'hourly_steps', 'screen_time_min', 'unlocks', 'pickups', 'night_screen_min', 'first_use_min', 'app_usage']
 const CORE_FIELDS = ['steps', 'sleep_hours', 'weight_kg'] as const
 
@@ -411,15 +458,29 @@ export async function syncPhoneHealth(supabase: SupabaseClient, userId: string, 
   // Built-in pedometer. Health Connect apps often read the same chip, so take
   // the larger count instead of adding them up.
   let stepDays: Record<string, StepDay> = {}
+  let sensorSleep: Record<string, number> = {}
   if (trackerOn) {
-    try { stepDays = await readStepTracker(days) } catch {}
+    try { ({ byDate: stepDays, sleep: sensorSleep } = await readStepTracker(days)) } catch {}
+    ensureBackgroundSync(userId)
+    for (const [date, hours] of Object.entries(sensorSleep)) {
+      const d = (byDate[date] ??= {})
+      // Phone sensors (motion + light) beat a screen-off guess; a sleep tracker in Health Connect beats both.
+      if (d.sleep_hours == null && hours >= 1) Object.assign(d, { sleep_hours: hours, sleep_source: 'phone_sensors' as const })
+    }
+    for (const [date, sd] of Object.entries(stepDays)) {
+      const acts = sd.activities ?? {}
+      if (!Object.keys(acts).length) continue
+      const d = (byDate[date] ??= {})
+      d.activity_minutes = acts
+    }
     const needsBody = Object.values(stepDays).some(d => d.steps > 0)
     const body = needsBody ? await bodyStats(supabase, userId) : { heightCm: null, weightKg: null }
     for (const [date, sd] of Object.entries(stepDays)) {
       if (sd.steps <= 0) continue
       const d = (byDate[date] ??= {})
       d.hourly_steps = hourlyFromQuarters(sd.quarters)
-      d.active_minutes = sd.activeMinutes
+      // Cadence-based active minutes cover walking and running; add cycling from Activity Recognition.
+      d.active_minutes = sd.activeMinutes + (sd.activities?.cycling ?? 0)
       if (d.steps == null || sd.steps > d.steps) {
         d.steps = sd.steps
         d.step_source = 'phone'
@@ -461,13 +522,20 @@ export async function syncPhoneHealth(supabase: SupabaseClient, userId: string, 
   const existingByDate = Object.fromEntries((existing ?? []).map((r: any) => [r.date, r]))
 
   // Most complete column set first; drop a migration's columns if it isn't applied.
-  const levels = [[...CORE_FIELDS, ...COLUMNS_015, ...COLUMNS_016], [...CORE_FIELDS, ...COLUMNS_015], [...CORE_FIELDS]]
+  const levels = [
+    [...CORE_FIELDS, ...COLUMNS_015, ...COLUMNS_016, ...COLUMNS_018],
+    [...CORE_FIELDS, ...COLUMNS_015, ...COLUMNS_016],
+    [...CORE_FIELDS, ...COLUMNS_015],
+    [...CORE_FIELDS],
+  ]
   let level = 0
   for (const date of dates) {
     const m: Record<string, any> = { ...byDate[date] }
     const prev = existingByDate[date]
     // Never overwrite sleep the user typed in themselves (sleep_source null).
     if (prev?.sleep_hours != null && prev.sleep_source == null) { delete m.sleep_hours; delete m.sleep_source }
+    // Sensor-detected sleep (saved by the background sync) beats a screen-off guess.
+    if (prev?.sleep_source === 'phone_sensors' && m.sleep_source === 'phone_usage') { delete m.sleep_hours; delete m.sleep_source }
     // Keep a higher hand-typed step count (e.g. a walk without the phone).
     if (m.steps != null && prev?.steps != null && prev.step_source == null && prev.steps > m.steps) {
       delete m.steps; delete m.step_source

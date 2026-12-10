@@ -113,6 +113,17 @@ export default function WellbeingInsights({ history }: { history: WellbeingRow[]
               <p className="text-sm font-semibold text-warm-800">{today.active_minutes != null ? `${today.active_minutes} min` : '—'}</p>
             </div>
           </div>
+          {today.activity_minutes && Object.keys(today.activity_minutes).length > 0 && (
+            <div className="flex flex-wrap gap-1.5 mb-3" aria-label="Detected by your phone's motion sensors">
+              {([['walking', '🚶 Walking'], ['running', '🏃 Running'], ['cycling', '🚴 Cycling'], ['vehicle', '🚗 In vehicle']] as const)
+                .filter(([k]) => (today.activity_minutes as any)[k] > 0)
+                .map(([k, label]) => (
+                  <span key={k} className="px-2 py-0.5 rounded-full bg-warm-50 border border-warm-100 text-[11px] text-warm-600">
+                    {label} {formatMinutes((today.activity_minutes as any)[k])}
+                  </span>
+                ))}
+            </div>
+          )}
           {hourly && (
             <>
               <p className="text-[10px] text-warm-400 mb-1">Steps by hour</p>

@@ -42,6 +42,11 @@
             android:exported="false"
             android:foregroundServiceType="health" />
 
+        <!-- Activity Recognition transitions + Sleep API segments (ActivitySensing). -->
+        <receiver
+            android:name=".ActivityReceiver"
+            android:exported="false" />
+
         <!-- Restarts step tracking after a reboot or app update. -->
         <receiver
             android:name=".BootReceiver"

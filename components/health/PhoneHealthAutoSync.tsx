@@ -1,7 +1,9 @@
 'use client'
-// Pulls the latest steps / sleep / heart rate from the phone whenever the
-// native app is opened or brought back to the foreground (at most every 15
-// min), then refreshes server-rendered pages so the new numbers show up.
+// Pulls the latest steps / sleep / screen time from the phone whenever the
+// native app is opened or brought back to the foreground, and every 15 min
+// while it stays open, then refreshes server-rendered pages so the new
+// numbers (and the wellbeing analysis) show up. While the app is closed the
+// native service uploads on its own (BackgroundSync.java).
 // Renders nothing; a no-op on the web app or before the user connects.
 import { useEffect } from 'react'
 import { useRouter } from 'next/navigation'
@@ -35,8 +37,12 @@ export default function PhoneHealthAutoSync({ userId }: { userId: string }) {
     }
 
     maybeSync()
+    const timer = window.setInterval(maybeSync, 15 * 60_000 + 5_000)
     document.addEventListener('visibilitychange', maybeSync)
-    return () => document.removeEventListener('visibilitychange', maybeSync)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', maybeSync)
+    }
   }, [userId, router])
 
   return null

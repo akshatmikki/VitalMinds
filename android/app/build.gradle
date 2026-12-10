@@ -16,7 +16,25 @@ android {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    // A fixed debug signing key, so the SHA-1 registered for Google Sign-In
+    // (Google Cloud Console → Android OAuth client) stays the same on every
+    // build. CI writes it from the DEBUG_KEYSTORE_BASE64 secret; without the
+    // file, Gradle falls back to the machine's default debug key.
+    signingConfigs {
+        debug {
+            def ks = file('vitalmind-debug.keystore')
+            if (ks.exists()) {
+                storeFile ks
+                storePassword 'vitalmind'
+                keyAlias 'vitalmind'
+                keyPassword 'vitalmind'
+            }
+        }
+    }
     buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
@@ -46,6 +64,8 @@ dependencies {
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
+    // Activity Recognition (walking/running/cycling/vehicle) + Sleep API — see ActivitySensing.java
+    implementation "com.google.android.gms:play-services-location:21.3.0"
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"

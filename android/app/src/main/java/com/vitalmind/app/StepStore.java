@@ -29,6 +29,12 @@ import java.util.Locale;
  * count once they form a walking "bout": at least MIN_BOUT_STEPS steps with
  * no pause longer than BOUT_GAP_MS, at a human pace (<= MAX_STEPS_PER_SEC).
  * Shorter bursts are held back and dropped if walking doesn't follow.
+ * Steps while Activity Recognition says the phone is in a vehicle are
+ * dropped too (road bumps).
+ *
+ * Also keeps what the motion sensors detected (ActivityReceiver): minutes
+ * walking / running / cycling / in a vehicle per day, and sleep segments from
+ * Google's Sleep API.
  *
  * Kept for 35 days in SharedPreferences as
  *   { "yyyyMMdd": { "s": [96 step counts], "a": [96 active-minute counts] } }
@@ -54,6 +60,10 @@ public final class StepStore {
     private static final String K_LAST_TS = "lastTs";
     private static final String K_LAST_BOOT = "lastBoot";
     public static final String K_TRACKING = "tracking";
+    private static final String K_CUR_ACT = "curActivity";
+    private static final String K_CUR_SINCE = "curActivitySince";
+    private static final String K_SLEEP = "sleepSegments";
+    private static final long KEEP_SLEEP_MS = 14L * 86_400_000L;
 
     private static StepStore instance;
 
@@ -68,6 +78,11 @@ public final class StepStore {
     private int lastBoot;
     private long lastPersist = 0;
     private boolean dirty = false;
+    // Activity currently detected by Activity Recognition ("walking", "running",
+    // "cycling", "vehicle", "still") and since when; null = unknown.
+    private String curActivity;
+    private long curActivitySince;
+    private JSONArray sleepSegments; // [[startMs, endMs, status], ...]
 
     // Current bout of steps not yet confirmed as walking (memory only).
     private final java.util.ArrayList<long[]> pending = new java.util.ArrayList<>(); // [ts, steps]
@@ -98,6 +113,15 @@ public final class StepStore {
         this.lastCounter = prefs.getLong(K_LAST_COUNTER, -1);
         this.lastTs = prefs.getLong(K_LAST_TS, 0);
         this.lastBoot = prefs.getInt(K_LAST_BOOT, Integer.MIN_VALUE);
+        this.curActivity = prefs.getString(K_CUR_ACT, null);
+        this.curActivitySince = prefs.getLong(K_CUR_SINCE, 0);
+        JSONArray sleep;
+        try {
+            sleep = new JSONArray(prefs.getString(K_SLEEP, "[]"));
+        } catch (Exception e) {
+            sleep = new JSONArray();
+        }
+        this.sleepSegments = sleep;
     }
 
     public boolean isTrackingEnabled() {
@@ -187,6 +211,10 @@ public final class StepStore {
 
     // Steps with precise timing (service running): only kept once they form a walking bout.
     private void addFine(long delta, long ts) {
+        if ("vehicle".equals(curActivity)) {
+            closeBout();
+            return;
+        }
         if (!pending.isEmpty() || boutConfirmed) {
             if (ts - boutLastTs > BOUT_GAP_MS) closeBout();
         }
@@ -240,14 +268,7 @@ public final class StepStore {
 
     private void addToBucket(long ts, long steps, long active) {
         try {
-            String key = dayKey(ts);
-            JSONObject day = days.optJSONObject(key);
-            if (day == null) {
-                day = new JSONObject();
-                day.put("s", zeros());
-                day.put("a", zeros());
-                days.put(key, day);
-            }
+            JSONObject day = dayObject(ts);
             int idx = bucketIndex(ts);
             JSONArray s = day.getJSONArray("s");
             JSONArray a = day.getJSONArray("a");
@@ -265,6 +286,9 @@ public final class StepStore {
         prune();
         prefs.edit()
             .putString(K_DAYS, days.toString())
+            .putString(K_CUR_ACT, curActivity)
+            .putLong(K_CUR_SINCE, curActivitySince)
+            .putString(K_SLEEP, sleepSegments.toString())
             .putLong(K_LAST_COUNTER, lastCounter)
             .putLong(K_LAST_TS, lastTs)
             .putInt(K_LAST_BOOT, lastBoot)
@@ -301,6 +325,7 @@ public final class StepStore {
                     o.put("steps", sum(day.optJSONArray("s")));
                     o.put("activeMinutes", sum(day.optJSONArray("a")));
                     o.put("quarters", day.optJSONArray("s"));
+                    o.put("activities", activitiesFor(day, ts));
                     out.put(o);
                 } catch (Exception ignored) {
                 }
@@ -308,6 +333,125 @@ public final class StepStore {
             cal.add(Calendar.DAY_OF_YEAR, 1);
         }
         return out;
+    }
+
+    /** Activity Recognition transition. type: walking / running / cycling / vehicle / still. */
+    public synchronized void onActivity(String type, boolean enter, long ts) {
+        if (enter) {
+            closeActivity(ts);
+            curActivity = type;
+            curActivitySince = ts;
+        } else if (type.equals(curActivity)) {
+            closeActivity(ts);
+            curActivity = null;
+        }
+        dirty = true;
+        maybePersist(true);
+    }
+
+    public synchronized String currentActivity() {
+        return curActivity;
+    }
+
+    private void closeActivity(long ts) {
+        if (curActivity == null || "still".equals(curActivity) || ts <= curActivitySince) return;
+        // Ignore implausibly long stretches (missed exit event).
+        long from = Math.max(curActivitySince, ts - 6 * 3_600_000L);
+        addActivityMs(curActivity, from, ts);
+    }
+
+    private void addActivityMs(String type, long from, long to) {
+        long t = from;
+        while (t < to) {
+            Calendar c = Calendar.getInstance();
+            c.setTimeInMillis(t);
+            c.set(Calendar.HOUR_OF_DAY, 0);
+            c.set(Calendar.MINUTE, 0);
+            c.set(Calendar.SECOND, 0);
+            c.set(Calendar.MILLISECOND, 0);
+            c.add(Calendar.DAY_OF_YEAR, 1);
+            long end = Math.min(to, c.getTimeInMillis());
+            try {
+                JSONObject day = dayObject(t);
+                JSONObject act = day.optJSONObject("act");
+                if (act == null) {
+                    act = new JSONObject();
+                    day.put("act", act);
+                }
+                act.put(type, act.optLong(type) + (end - t));
+            } catch (Exception ignored) {
+            }
+            t = end;
+        }
+        dirty = true;
+    }
+
+    // Minutes per activity for one day, including the activity still in progress.
+    private JSONObject activitiesFor(JSONObject day, long dayTs) {
+        JSONObject out = new JSONObject();
+        JSONObject act = day.optJSONObject("act");
+        String[] types = { "walking", "running", "cycling", "vehicle" };
+        long now = System.currentTimeMillis();
+        for (String type : types) {
+            long ms = act == null ? 0 : act.optLong(type);
+            if (type.equals(curActivity) && dayKey(now).equals(dayKey(dayTs))) {
+                Calendar c = Calendar.getInstance();
+                c.set(Calendar.HOUR_OF_DAY, 0);
+                c.set(Calendar.MINUTE, 0);
+                c.set(Calendar.SECOND, 0);
+                c.set(Calendar.MILLISECOND, 0);
+                long from = Math.max(Math.max(curActivitySince, c.getTimeInMillis()), now - 6 * 3_600_000L);
+                if (now > from) ms += now - from;
+            }
+            try {
+                if (ms >= 60_000L) out.put(type, Math.round(ms / 60_000.0));
+            } catch (Exception ignored) {
+            }
+        }
+        return out;
+    }
+
+    /** A sleep segment from Google's Sleep API (status: 0 = successful, others = missing/partial data). */
+    public synchronized void addSleepSegment(long start, long end, int status) {
+        try {
+            long cutoff = System.currentTimeMillis() - KEEP_SLEEP_MS;
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < sleepSegments.length(); i++) {
+                JSONArray seg = sleepSegments.getJSONArray(i);
+                if (seg.getLong(1) < cutoff || seg.getLong(0) == start) continue;
+                next.put(seg);
+            }
+            JSONArray seg = new JSONArray();
+            seg.put(start);
+            seg.put(end);
+            seg.put(status);
+            next.put(seg);
+            sleepSegments = next;
+            dirty = true;
+            maybePersist(true);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** [[startMs, endMs, status], ...] */
+    public synchronized JSONArray sleepSegments() {
+        try {
+            return new JSONArray(sleepSegments.toString());
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private JSONObject dayObject(long ts) throws Exception {
+        String key = dayKey(ts);
+        JSONObject day = days.optJSONObject(key);
+        if (day == null) {
+            day = new JSONObject();
+            day.put("s", zeros());
+            day.put("a", zeros());
+            days.put(key, day);
+        }
+        return day;
     }
 
     private void prune() {

@@ -26,6 +26,8 @@ export default function MobileHeader({ profile, totalXP }: { profile: any; total
 
   async function signOut() {
     setOpen(false)
+    // Stop the phone uploading this account's data in the background.
+    await import('@/lib/health/phone-health').then(m => m.stopBackgroundSync()).catch(() => {})
     await supabase.auth.signOut()
     router.push('/login')
     router.refresh()

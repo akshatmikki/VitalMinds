@@ -14,7 +14,9 @@ import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.SystemClock;
 
 import androidx.core.app.NotificationCompat;
@@ -37,6 +39,17 @@ public class StepTrackerService extends Service implements SensorEventListener {
     private static final int NOTIFICATION_ID = 4201;
     private static final int MAX_REPORT_LATENCY_US = 60_000_000;
     private static final long NOTIFY_EVERY_MS = 60_000L;
+    private static final long SYNC_EVERY_MS = 30 * 60_000L;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable syncTick = new Runnable() {
+        @Override
+        public void run() {
+            StepStore.get(StepTrackerService.this).maybePersist(true);
+            BackgroundSync.runAsync(StepTrackerService.this, false);
+            handler.postDelayed(this, SYNC_EVERY_MS);
+        }
+    };
 
     private SensorManager sensorManager;
     private long lastNotify = 0;
@@ -91,6 +104,11 @@ public class StepTrackerService extends Service implements SensorEventListener {
         Sensor counter = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER);
         sensorManager.unregisterListener(this);
         sensorManager.registerListener(this, counter, SensorManager.SENSOR_DELAY_NORMAL, MAX_REPORT_LATENCY_US);
+        // Walking / vehicle / still detection + Sleep API (lost on reboot, so re-register here).
+        ActivitySensing.register(this);
+        // Upload wellbeing data every 30 min even while the app is closed.
+        handler.removeCallbacks(syncTick);
+        handler.postDelayed(syncTick, 60_000L);
         return START_STICKY;
     }
 
@@ -122,6 +140,7 @@ public class StepTrackerService extends Service implements SensorEventListener {
     @Override
     public void onDestroy() {
         if (sensorManager != null) sensorManager.unregisterListener(this);
+        handler.removeCallbacks(syncTick);
         StepStore.get(this).maybePersist(true);
         super.onDestroy();
     }

@@ -17,6 +17,8 @@ export type WellbeingRow = {
   pickups?: number | null
   night_screen_min?: number | null
   first_use_min?: number | null
+  activity_minutes?: { walking?: number; running?: number; cycling?: number; vehicle?: number } | null
+  sleep_source?: string | null
   app_usage?: { apps?: Array<{ label: string; category: string; min: number }>; categories?: Record<string, number> } | null
 }
 
@@ -106,6 +108,17 @@ export function analyzeWellbeing(rows: WellbeingRow[]): WellbeingReport {
     insights.push(activeTotal >= WEEKLY_ACTIVE_GOAL
       ? { tone: 'good', title: 'Activity goal met', detail: `${activeTotal} active minutes in the last 7 days — above the ${WEEKLY_ACTIVE_GOAL}-minute weekly guideline.` }
       : { tone: activeTotal < 60 ? 'warn' : 'info', title: 'Active minutes', detail: `${activeTotal} of ${WEEKLY_ACTIVE_GOAL} recommended active minutes this week. Brisk walking counts.` })
+  }
+
+  // What the motion sensors saw (Activity Recognition).
+  const actDays = week.filter(r => r.activity_minutes)
+  if (actDays.length >= 2) {
+    const tot = { walking: 0, running: 0, cycling: 0, vehicle: 0 }
+    for (const r of actDays) for (const k of Object.keys(tot) as (keyof typeof tot)[]) tot[k] += r.activity_minutes?.[k] ?? 0
+    const perDay = (m: number) => Math.round(m / actDays.length)
+    const vigorous = tot.running + tot.cycling
+    if (vigorous >= 30) insights.push({ tone: 'good', title: 'Cardio detected', detail: `Your phone's sensors picked up ${formatMinutes(tot.running)} of running and ${formatMinutes(tot.cycling)} of cycling this week.` })
+    if (perDay(tot.vehicle) >= 90) insights.push({ tone: 'info', title: 'Lots of time in transit', detail: `About ${formatMinutes(perDay(tot.vehicle))} a day in a vehicle. A short walk before or after the commute helps balance the sitting.` })
   }
 
   // When are they most active / longest sedentary stretch today?
