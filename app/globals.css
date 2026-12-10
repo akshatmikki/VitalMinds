@@ -47,8 +47,13 @@
 
 /* ─── Card entrance ────────────────────────────────── */
 @keyframes cardEntrance {
-  from { opacity: 0; transform: translateY(14px) scale(.98); }
-  to   { opacity: 1; transform: translateY(0)    scale(1);   }
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+/* Respect the system "reduce motion" setting (also saves battery on phones). */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
 
 /* ─── Gradient background shift ───────────────────── */
@@ -65,17 +70,17 @@
 
 /* ─── Applied animation classes ────────────────────── */
 .float    { animation: floatY 4s ease-in-out infinite; }
-.card-in  { animation: cardEntrance .28s ease-out both; opacity: 0; will-change: transform, opacity; }
+.card-in  { animation: cardEntrance .18s ease-out both; }
 .animate-gradient { background-size: 200% 200%; animation: gradientShift 6s ease infinite; }
 .spin-slow { animation: spin-slow 20s linear infinite; }
 
 /* ─── Stagger delays ───────────────────────────────── */
-.stagger-1 { animation-delay: .04s; }
-.stagger-2 { animation-delay: .08s; }
-.stagger-3 { animation-delay: .12s; }
-.stagger-4 { animation-delay: .16s; }
-.stagger-5 { animation-delay: .20s; }
-.stagger-6 { animation-delay: .24s; }
+.stagger-1 { animation-delay: .02s; }
+.stagger-2 { animation-delay: .04s; }
+.stagger-3 { animation-delay: .06s; }
+.stagger-4 { animation-delay: .08s; }
+.stagger-5 { animation-delay: .1s; }
+.stagger-6 { animation-delay: .12s; }
 
 /* ─── Gradient text ────────────────────────────────── */
 .grad-cyan-purple {

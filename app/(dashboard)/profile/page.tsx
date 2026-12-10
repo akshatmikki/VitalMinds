@@ -63,8 +63,9 @@ export default async function ProfilePage() {
 
   const levelInfo = getLevelInfo(xpData?.total_xp ?? 0)
 
-  const memberSince = user?.created_at
-    ? new Date(user.created_at).toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
+  const createdAt = user?.created_at ?? (await supabase.auth.getUser()).data.user?.created_at
+  const memberSince = createdAt
+    ? new Date(createdAt).toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
     : null
 
   const initials = profile?.full_name

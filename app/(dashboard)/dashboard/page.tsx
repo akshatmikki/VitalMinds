@@ -5,14 +5,8 @@ import Link from 'next/link'
 import { getMoodEmoji, getMoodLabel, formatDate } from '@/lib/utils'
 import { MessageCircle, BookOpen, Heart, Activity, TrendingUp } from 'lucide-react'
 
-import MoodChart from '@/components/mood/MoodChart'
 import QuickMoodLog from '@/components/mood/QuickMoodLog'
-import EmotionRadarChart from '@/components/mood/EmotionRadarChart'
-import EmotionalWeather from '@/components/mood/EmotionalWeather'
-import MoodPrediction from '@/components/mood/MoodPrediction'
-import SmartInsights from '@/components/dashboard/SmartInsights'
-import GratitudeJar from '@/components/wellness/GratitudeJar'
-import WellnessPanel from '@/components/wellness/WellnessPanel'
+import { MoodChart, EmotionRadarChart, EmotionalWeather, MoodPrediction, SmartInsights, WellnessPanel } from '@/components/dashboard/LazyWidgets'
 
 export default async function DashboardPage() {
   const user = await getUser()

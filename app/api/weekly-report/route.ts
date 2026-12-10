@@ -1,97 +1,70 @@
 import { createClient } from '@/lib/supabase/server'
-import { generateWeeklyInsight } from '@/lib/ai/groq'
+import { generateWeeklyInsight, aiErrorMessage } from '@/lib/ai/groq'
 import { getUser } from '@/lib/supabase/cached'
-import { calcWellnessScore } from '@/lib/health/calculations'
+import { buildWeeklyReport, weekKey } from '@/lib/reports/weekly'
 
-export async function POST(_req: Request) {
+// Generates (or regenerates) the full report for the last 7 days and stores
+// it under the current week. Called with fetch from the Reports page:
+//   body: { today: 'YYYY-MM-DD' (device-local), tzOffset: Date#getTimezoneOffset() }
+// Returns the saved report row as JSON.
+
+// The AI call can take several seconds; the default 10s limit is too tight.
+export const maxDuration = 60
+export async function POST(req: Request) {
+  const supabase = createClient()
+  const user = await getUser()
+  if (!user) return Response.json({ error: 'Please sign in again.' }, { status: 401 })
+
+  let body: any = {}
+  try { body = await req.json() } catch {}
+  const today = /^\d{4}-\d{2}-\d{2}$/.test(body?.today) ? body.today : new Date().toISOString().slice(0, 10)
+  const tzOffset = Number.isFinite(body?.tzOffset) && Math.abs(body.tzOffset) <= 14 * 60 ? Number(body.tzOffset) : 0
+
   try {
-    const supabase = createClient()
-    const user = await getUser()
-    if (!user) return new Response('Unauthorized', { status: 401 })
-
-    const weekStart = new Date()
-    weekStart.setDate(weekStart.getDate() - weekStart.getDay())
-    const weekStartStr = weekStart.toISOString().split('T')[0]
-
-    // Check if report already exists for this week
-    const { data: existing } = await supabase
-      .from('weekly_reports').select('id').eq('user_id', user.id).eq('week_start', weekStartStr).single()
-    if (existing) return Response.json({ cached: true, weekStart: weekStartStr })
-
-    const sevenDaysAgo = new Date(Date.now() - 7 * 86_400_000).toISOString().split('T')[0]
-
-    const [
-      { data: profile },
-      { data: moodLogs },
-      { data: healthMetrics },
-      { data: habits },
-      { data: habitLogs },
-      { count: journalCount },
-    ] = await Promise.all([
-      supabase.from('profiles').select('full_name').eq('id', user.id).single(),
-      supabase.from('mood_logs').select('score, emotion_tags, logged_at').eq('user_id', user.id).gte('logged_at', sevenDaysAgo),
-      supabase.from('health_metrics').select('*').eq('user_id', user.id).gte('date', sevenDaysAgo),
-      supabase.from('habits').select('id, name').eq('user_id', user.id).eq('is_active', true),
-      supabase.from('habit_logs').select('habit_id').eq('user_id', user.id).gte('logged_date', sevenDaysAgo).eq('completed', true),
-      supabase.from('journal_entries').select('*', { count: 'exact', head: true }).eq('user_id', user.id).gte('created_at', sevenDaysAgo),
-    ])
-
-    const avgMood = moodLogs?.length
-      ? moodLogs.reduce((s, l) => s + l.score, 0) / moodLogs.length
-      : null
-
-    const avgSleep = healthMetrics?.length
-      ? healthMetrics.filter(m => m.sleep_hours).reduce((s, m) => s + (m.sleep_hours ?? 0), 0) / healthMetrics.filter(m => m.sleep_hours).length
-      : null
-
-    // Count emotion frequencies
-    const emotionFreq: Record<string, number> = {}
-    moodLogs?.forEach(l => {
-      const tags: string[] = l.emotion_tags ?? []
-      tags.forEach(t => { emotionFreq[t] = (emotionFreq[t] ?? 0) + 1 })
-    })
-    const topEmotions = Object.entries(emotionFreq).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([e]) => e)
-
-    // Mood trend
-    const firstHalf = moodLogs?.slice(0, Math.floor((moodLogs?.length ?? 0) / 2)) ?? []
-    const secondHalf = moodLogs?.slice(Math.floor((moodLogs?.length ?? 0) / 2)) ?? []
-    const f = firstHalf.length ? firstHalf.reduce((s, l) => s + l.score, 0) / firstHalf.length : 5
-    const s = secondHalf.length ? secondHalf.reduce((s, l) => s + l.score, 0) / secondHalf.length : 5
-    const moodTrend: 'up' | 'down' | 'stable' = f > s + 0.5 ? 'up' : f < s - 0.5 ? 'down' : 'stable'
-
-    const wellnessScore = calcWellnessScore({
-      todayMetrics: healthMetrics?.[0] ?? null,
-      habits: habits ?? [],
-      completedHabitIds: (habitLogs ?? []).map((l: any) => l.habit_id),
-      recentMoods: moodLogs ?? [],
-      sevenDayMetrics: healthMetrics ?? [],
-    })
+    const report = await buildWeeklyReport(supabase, user.id, today, tzOffset)
+    if (!report.hasData) {
+      return Response.json(
+        { error: 'Not enough data yet. Log your mood, sleep or habits, or turn on phone tracking on the Health page, then try again.' },
+        { status: 422 },
+      )
+    }
 
     const insight = await generateWeeklyInsight({
-      userName: profile?.full_name || 'friend',
-      avgMood,
-      avgSleep,
-      habitsCompleted: habitLogs?.length ?? 0,
-      totalHabits: habits?.length ?? 0,
-      journalCount: journalCount ?? 0,
-      wellnessScore: wellnessScore.overall,
-      topEmotions,
-      moodTrend,
+      userName: report.userName,
+      goals: report.goals,
+      details: report.details,
+      wellnessScore: report.wellnessScore,
     })
+    report.details.recommendations = insight.recommendations
 
-    await supabase.from('weekly_reports').upsert({
+    const st = report.details.stats
+    const row: Record<string, any> = {
       user_id: user.id,
-      week_start: weekStartStr,
+      week_start: weekKey(today),
       narrative: insight.narrative,
       highlights: insight.highlights,
-      avg_mood: avgMood,
-      avg_sleep: avgSleep,
-      habits_completed: habitLogs?.length ?? 0,
-      wellness_score: wellnessScore.overall,
-    })
+      avg_mood: st.mood.value,
+      avg_sleep: st.sleep.value,
+      habits_completed: report.details.habits.reduce((s, h) => s + h.done, 0),
+      wellness_score: report.wellnessScore,
+      details: report.details,
+      updated_at: new Date().toISOString(),
+    }
 
-    return Response.json({ narrative: insight.narrative, highlights: insight.highlights, weekStart: weekStartStr })
+    let { data, error } = await supabase.from('weekly_reports')
+      .upsert(row, { onConflict: 'user_id,week_start' }).select().single()
+    // Migration 017 not applied yet: save without the new columns.
+    if (error && /column|schema cache/i.test(error.message)) {
+      const { details, updated_at, ...basic } = row
+      ;({ data, error } = await supabase.from('weekly_reports')
+        .upsert(basic, { onConflict: 'user_id,week_start' }).select().single())
+      if (!error && data) data = { ...data, details }
+    }
+    if (error) throw new Error(error.message)
+
+    return Response.json({ report: data })
   } catch (e: any) {
-    return new Response(JSON.stringify({ error: e.message }), { status: 500 })
+    const msg = e?.status || /groq|api key|model/i.test(String(e?.message)) ? aiErrorMessage(e) : (e?.message ?? 'Could not generate the report.')
+    return Response.json({ error: msg }, { status: 500 })
   }
 }

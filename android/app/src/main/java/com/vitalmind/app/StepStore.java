@@ -24,6 +24,12 @@ import java.util.Locale;
  * rebooted) is still attributed to roughly the right hours and days.
  * Active minutes are minutes with a walking cadence (>= 60 steps/min).
  *
+ * Phantom-step filter: cheap step-counter chips also count jolts (phone on a
+ * vibrating desk, picked up, a bumpy ride). Like fitness apps, steps only
+ * count once they form a walking "bout": at least MIN_BOUT_STEPS steps with
+ * no pause longer than BOUT_GAP_MS, at a human pace (<= MAX_STEPS_PER_SEC).
+ * Shorter bursts are held back and dropped if walking doesn't follow.
+ *
  * Kept for 35 days in SharedPreferences as
  *   { "yyyyMMdd": { "s": [96 step counts], "a": [96 active-minute counts] } }
  * Writes are batched (at most once a minute) because sensor events arrive
@@ -37,6 +43,10 @@ public final class StepStore {
     private static final int ACTIVE_CADENCE = 60;      // steps per minute
     private static final long FINE_GAP_MS = 2 * 60_000L;
     private static final long PERSIST_EVERY_MS = 60_000L;
+    private static final int MIN_BOUT_STEPS = 12;
+    private static final long BOUT_GAP_MS = 8_000L;
+    private static final double MAX_STEPS_PER_SEC = 4.5;  // faster than sprinting = vibration
+    private static final int MIN_COARSE_STEPS = 20;       // smaller totals over a long gap are noise
 
     private static final String PREFS = "vm_step_store";
     private static final String K_DAYS = "days";
@@ -58,6 +68,13 @@ public final class StepStore {
     private int lastBoot;
     private long lastPersist = 0;
     private boolean dirty = false;
+
+    // Current bout of steps not yet confirmed as walking (memory only).
+    private final java.util.ArrayList<long[]> pending = new java.util.ArrayList<>(); // [ts, steps]
+    private long pendingSteps = 0;
+    private long boutStart = 0;
+    private long boutLastTs = 0;
+    private boolean boutConfirmed = false;
 
     // Minute accumulator for active-minute detection (memory only).
     private long curMinute = -1;
@@ -101,11 +118,15 @@ public final class StepStore {
         if (lastCounter >= 0) {
             long delta;
             long from = lastTs;
-            if (boot != lastBoot || counter < lastCounter) {
-                // Rebooted: the counter restarted at 0, so everything it holds
-                // was walked since boot.
+            long bootTime = System.currentTimeMillis() - SystemClock.elapsedRealtime();
+            // Only call it a reboot when the counter went backwards, or the boot
+            // count changed AND the phone booted after the last reading — a
+            // misread boot count must not re-add the whole since-boot total.
+            boolean rebooted = counter < lastCounter
+                || (boot != -1 && lastBoot != Integer.MIN_VALUE && boot != lastBoot && bootTime > lastTs);
+            if (rebooted) {
+                // The counter restarted at 0, so everything it holds was walked since boot.
                 delta = counter;
-                long bootTime = System.currentTimeMillis() - SystemClock.elapsedRealtime();
                 from = Math.max(lastTs, bootTime);
             } else {
                 delta = counter - lastCounter;
@@ -124,28 +145,86 @@ public final class StepStore {
     private void add(long delta, long from, long to) {
         long gap = to - from;
         if (gap <= FINE_GAP_MS) {
-            addToBucket(to, delta, 0);
-            trackCadence(delta, to);
+            addFine(delta, to);
             return;
         }
-        // Coarse gap (no service running): spread steps evenly over the gap.
-        // Without per-minute timing, credit active minutes only for clearly
-        // sustained walking (~100 steps/min).
+        closeBout();
+        if (delta < MIN_COARSE_STEPS) return;
+        // Coarse gap (service wasn't running): we only know the total, so
+        // spread it over the gap — weighted towards daytime, since nobody
+        // walks much between 23:00 and 06:00 while the phone sits still.
+        // Credit active minutes only for clearly sustained walking (~100 steps/min).
         long activeMinutes = delta >= 1000 ? Math.min(delta / 100, gap / 60_000L) : 0;
+        java.util.ArrayList<long[]> segs = new java.util.ArrayList<>(); // [start, end]
+        double totalWeight = 0;
         long t = from;
-        long stepsLeft = delta;
-        long activeLeft = activeMinutes;
         while (t < to) {
-            long bucketEnd = (t / BUCKET_MS + 1) * BUCKET_MS;
-            long segEnd = Math.min(bucketEnd, to);
-            double share = (double) (segEnd - t) / gap;
-            long s = segEnd == to ? stepsLeft : Math.min(stepsLeft, Math.round(delta * share));
-            long a = segEnd == to ? activeLeft : Math.min(activeLeft, Math.round(activeMinutes * share));
-            if (s > 0 || a > 0) addToBucket(t, s, a);
-            stepsLeft -= s;
-            activeLeft -= a;
+            long segEnd = Math.min((t / BUCKET_MS + 1) * BUCKET_MS, to);
+            segs.add(new long[] { t, segEnd });
+            totalWeight += (segEnd - t) * weight(t);
             t = segEnd;
         }
+        long stepsLeft = delta;
+        long activeLeft = activeMinutes;
+        for (int i = 0; i < segs.size(); i++) {
+            long[] seg = segs.get(i);
+            boolean last = i == segs.size() - 1;
+            double share = totalWeight > 0 ? (seg[1] - seg[0]) * weight(seg[0]) / totalWeight : 0;
+            long st = last ? stepsLeft : Math.min(stepsLeft, Math.round(delta * share));
+            long a = last ? activeLeft : Math.min(activeLeft, Math.round(activeMinutes * share));
+            if (st > 0 || a > 0) addToBucket(seg[0], st, a);
+            stepsLeft -= st;
+            activeLeft -= a;
+        }
+    }
+
+    private static double weight(long ts) {
+        Calendar c = Calendar.getInstance();
+        c.setTimeInMillis(ts);
+        int h = c.get(Calendar.HOUR_OF_DAY);
+        return (h >= 23 || h < 6) ? 0.05 : 1.0;
+    }
+
+    // Steps with precise timing (service running): only kept once they form a walking bout.
+    private void addFine(long delta, long ts) {
+        if (!pending.isEmpty() || boutConfirmed) {
+            if (ts - boutLastTs > BOUT_GAP_MS) closeBout();
+        }
+        if (pending.isEmpty() && !boutConfirmed) boutStart = ts;
+        boutLastTs = ts;
+
+        if (boutConfirmed) {
+            commit(delta, ts);
+            return;
+        }
+        pending.add(new long[] { ts, delta });
+        pendingSteps += delta;
+        if (pendingSteps >= MIN_BOUT_STEPS) {
+            double seconds = Math.max(1.0, (ts - boutStart) / 1000.0);
+            // A sudden big jump at an impossible pace is vibration, not walking —
+            // except a single batched event, which carries several steps at once.
+            if (pending.size() > 1 && pendingSteps / seconds > MAX_STEPS_PER_SEC) {
+                pending.clear();
+                pendingSteps = 0;
+                return;
+            }
+            boutConfirmed = true;
+            for (long[] p : pending) commit(p[1], p[0]);
+            pending.clear();
+            pendingSteps = 0;
+        }
+    }
+
+    /** Ends the current bout; an unconfirmed one was noise and is dropped. */
+    private void closeBout() {
+        pending.clear();
+        pendingSteps = 0;
+        boutConfirmed = false;
+    }
+
+    private void commit(long steps, long ts) {
+        addToBucket(ts, steps, 0);
+        trackCadence(steps, ts);
     }
 
     private void trackCadence(long delta, long ts) {

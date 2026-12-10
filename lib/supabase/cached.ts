@@ -1,8 +1,21 @@
 import { cache } from 'react'
 import { createClient } from './server'
 
-export const getUser = cache(async () => {
+export type AppUser = { id: string; email?: string; created_at?: string }
+
+// Who is signed in, once per request. getClaims() verifies the session JWT
+// locally (signing keys are cached), saving the round trip to Supabase Auth
+// that getUser() makes on every page load; projects still on the legacy JWT
+// secret fall back to that round trip inside getClaims() automatically.
+export const getUser = cache(async (): Promise<AppUser | null> => {
   const supabase = createClient()
+  try {
+    const { data, error } = await supabase.auth.getClaims()
+    if (!error) {
+      const claims = data?.claims
+      return claims?.sub ? { id: claims.sub, email: (claims.email as string | undefined) || undefined } : null
+    }
+  } catch {}
   const { data: { user } } = await supabase.auth.getUser()
   return user
 })

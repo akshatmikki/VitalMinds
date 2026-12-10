@@ -10,13 +10,13 @@ export default async function DashboardLayout({ children }: { children: React.Re
   const user = await getUser()
   if (!user) redirect('/login')
 
-  const profile = await getProfile(user.id)
+  const supabase = createClient()
+  const [profile, { data: xpData }] = await Promise.all([
+    getProfile(user.id),
+    supabase.from('user_xp').select('total_xp').eq('user_id', user.id).single(),
+  ])
 
   if (profile && !profile.onboarding_done) redirect('/onboarding')
-
-  const supabase = createClient()
-  const { data: xpData } = await supabase
-    .from('user_xp').select('total_xp').eq('user_id', user.id).single()
 
   return (
     <div className="app-shell flex h-screen">
