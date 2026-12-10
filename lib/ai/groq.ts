@@ -1,6 +1,7 @@
 import Groq from 'groq-sdk'
 import { calcWellnessScore, calcBMI } from '@/lib/health/calculations'
 import { analyzeWellbeing, formatMinutes } from '@/lib/health/wellbeing'
+import type { ReportDetails } from '@/lib/reports/weekly'
 
 const client = new Groq({ apiKey: process.env.GROQ_API_KEY })
 
@@ -195,7 +196,7 @@ Make it achievable and balanced across physical, mental, and social wellness.`
 
   try {
     const text = response.choices[0].message.content || '{}'
-    return JSON.parse(text)
+    return parseAiJson(text)
   } catch {
     return null
   }
@@ -232,7 +233,7 @@ export async function analyzeEmotion(text: string): Promise<string[]> {
       ]
     })
     const raw = response.choices[0].message.content?.trim() || '[]'
-    return JSON.parse(raw)
+    return parseAiJson(raw)
   } catch {
     return []
   }
@@ -262,7 +263,7 @@ export async function detectCrisisSignals(text: string): Promise<{ crisis: boole
       ]
     })
     const raw = response.choices[0].message.content?.trim() || '{}'
-    const result = JSON.parse(raw)
+    const result = parseAiJson(raw)
     if (!result.crisis) return NO_CRISIS
     return {
       crisis: true,
@@ -379,7 +380,7 @@ Start date: ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: '
 
   try {
     const raw = response.choices[0].message.content?.trim() || 'null'
-    return JSON.parse(raw)
+    return parseAiJson(raw)
   } catch {
     return null
   }
@@ -409,7 +410,7 @@ Average sleep: ${data.avgSleep}h | Habit completion: ${data.habitCompletion}% | 
         },
       ],
     })
-    return JSON.parse(response.choices[0].message.content?.trim() ?? '{}')
+    return parseAiJson(response.choices[0].message.content?.trim() ?? '{}')
   } catch {
     return { score: 6, confidence: 'low', reason: 'Not enough data yet.', tip: 'Log your mood daily for better predictions.' }
   }
@@ -443,7 +444,7 @@ Habit log dates: ${Array.from(new Set(data.habitLogs.map(l => l.logged_date))).s
         },
       ],
     })
-    return JSON.parse(response.choices[0].message.content?.trim() ?? '[]')
+    return parseAiJson(response.choices[0].message.content?.trim() ?? '[]')
   } catch {
     return []
   }
@@ -470,7 +471,7 @@ Return ONLY JSON: { "recap": "2-3 sentence warm summary of what was explored", "
         },
       ],
     })
-    return JSON.parse(response.choices[0].message.content?.trim() ?? '{}')
+    return parseAiJson(response.choices[0].message.content?.trim() ?? '{}')
   } catch {
     return { recap: 'A meaningful conversation.', themes: [], mood_shift: 'stable' }
   }
@@ -478,41 +479,77 @@ Return ONLY JSON: { "recap": "2-3 sentence warm summary of what was explored", "
 
 export async function generateWeeklyInsight(data: {
   userName: string
-  avgMood: number | null
-  avgSleep: number | null
-  habitsCompleted: number
-  totalHabits: number
-  journalCount: number
+  goals: string[]
+  details: ReportDetails
   wellnessScore: number
-  topEmotions: string[]
-  moodTrend: 'up' | 'down' | 'stable'
-}): Promise<{ narrative: string; highlights: string[] }> {
-  try {
-    const response = await groq.chat.completions.create({
-      model: MODEL,
-      max_tokens: 400,
-      messages: [
-        {
-          role: 'system',
-          content: `You are VitalMind's weekly insight writer. Write a warm, personal "Your Week in Review" summary.
-Return ONLY JSON: { "narrative": "2-3 sentence personal narrative", "highlights": ["3 short bullet highlights, each under 12 words"] }
-Be specific with the numbers. Celebrate wins. One gentle nudge if something needs attention. Warm, human, never clinical.`
-        },
-        {
-          role: 'user',
-          content: `Name: ${data.userName}
-Avg mood: ${data.avgMood?.toFixed(1) ?? 'not logged'}/10 (trend: ${data.moodTrend})
-Avg sleep: ${data.avgSleep?.toFixed(1) ?? 'not logged'}h
-Habits: ${data.habitsCompleted}/${data.totalHabits} completed
-Journal entries: ${data.journalCount}
-Wellness score: ${data.wellnessScore}/100
-Top emotions this week: ${data.topEmotions.join(', ') || 'not detected'}`
-        }
-      ]
-    })
-    const raw = response.choices[0].message.content?.trim() || '{}'
-    return JSON.parse(raw)
-  } catch {
-    return { narrative: 'Keep going — every small step counts.', highlights: [] }
+}): Promise<{ narrative: string; highlights: string[]; recommendations: string[] }> {
+  const { details: r } = data
+  const st = r.stats
+  const fmt = (s: { value: number | null; prev: number | null }, unit = '') =>
+    s.value == null ? 'not tracked' : `${s.value}${unit}${s.prev != null ? ` (previous week ${s.prev}${unit})` : ''}`
+  const dayLines = r.days.map(d =>
+    `${d.date}: steps ${d.steps ?? '–'}, sleep ${d.sleep ?? '–'}h, mood ${d.mood ?? '–'}/10, screen ${d.screenMin != null ? `${d.screenMin}min` : '–'}, habits done ${d.habitsDone}`,
+  ).join('\n')
+
+  const response = await groq.chat.completions.create({
+    model: MODEL,
+    max_tokens: 900,
+    messages: [
+      {
+        role: 'system',
+        content: `You are VitalMind's weekly wellness report writer. Write a warm, personal "Your Week in Review" for the user from their real data.
+Return ONLY JSON, no markdown fences:
+{ "narrative": "3-4 sentences", "highlights": ["3-4 short wins or notable facts, each under 14 words"], "recommendations": ["3 specific, doable actions for next week, each under 20 words"] }
+Rules: quote real numbers and compare with the previous week where it matters. Connect patterns across areas (e.g. late-night phone use and sleep, steps and mood). Celebrate wins first, then one gentle nudge. Never invent data that says "not tracked". Warm, human, never clinical or preachy.`,
+      },
+      {
+        role: 'user',
+        content: `Name: ${data.userName}
+Goals: ${data.goals.join(', ') || 'general wellness'}
+Week: ${r.range.start} to ${r.range.end}
+Wellbeing score: ${data.wellnessScore}/100 (activity ${r.wellbeing.activity ?? 'n/a'}, sleep ${r.wellbeing.sleep ?? 'n/a'}, digital balance ${r.wellbeing.digital ?? 'n/a'})
+Average steps/day: ${fmt(st.steps)}
+Active minutes (week total): ${fmt(st.activeMinTotal)}
+Average sleep: ${fmt(st.sleep, 'h')}
+Average mood: ${fmt(st.mood, '/10')} from ${st.moodLogs} check-ins
+Screen time/day: ${fmt(st.screenMin, ' min')}; unlocks/day: ${fmt(st.unlocks)}
+Water/day: ${fmt(st.waterMl, ' ml')}; food logged: ${fmt(st.calories, ' kcal/day')}
+Habit completion: ${fmt(st.habitRate, '%')}${r.habits.length ? ` — ${r.habits.map(h => `${h.name} ${h.done}/7`).join(', ')}` : ''}
+Journal entries: ${fmt(st.journalCount)}
+Top emotions: ${r.emotions.map(e => `${e.tag} (${e.count})`).join(', ') || 'none detected'}
+Top apps: ${r.topApps.map(a => `${a.label} ${a.minPerDay}min/day`).join(', ') || 'not tracked'}
+Patterns found: ${r.wellbeing.insights.map(i => i.title + ': ' + i.detail).join(' | ') || 'none'}
+Day by day:
+${dayLines}`,
+      },
+    ],
+  })
+  const parsed = parseJsonLoose<{ narrative?: string; highlights?: string[]; recommendations?: string[] }>(
+    response.choices[0].message.content ?? '',
+  )
+  if (!parsed?.narrative) throw new Error('The AI returned an unreadable report. Please try again.')
+  return {
+    narrative: String(parsed.narrative),
+    highlights: Array.isArray(parsed.highlights) ? parsed.highlights.map(String).slice(0, 4) : [],
+    recommendations: Array.isArray(parsed.recommendations) ? parsed.recommendations.map(String).slice(0, 3) : [],
   }
+}
+
+/** Like parseJsonLoose, but throws when nothing parses (callers fall back in their catch). */
+function parseAiJson(text: string): any {
+  const v = parseJsonLoose(text)
+  if (v == null) throw new Error('Unparseable AI JSON')
+  return v
+}
+
+/** Parses JSON from a model reply that may wrap it in ```json fences, <think> blocks or extra prose. */
+export function parseJsonLoose<T = any>(text: string): T | null {
+  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/g, '').replace(/```(?:json)?/gi, '').trim()
+  try { return JSON.parse(cleaned) } catch {}
+  const first = cleaned.search(/[[{]/)
+  if (first < 0) return null
+  const open = cleaned[first]
+  const last = cleaned.lastIndexOf(open === '{' ? '}' : ']')
+  if (last <= first) return null
+  try { return JSON.parse(cleaned.slice(first, last + 1)) } catch { return null }
 }

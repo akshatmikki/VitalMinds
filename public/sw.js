@@ -1,4 +1,5 @@
-const CACHE = 'vitalmind-v1'
+const CACHE = 'vitalmind-v2'
+const STATIC_CACHE = 'vitalmind-static-v1'
 const OFFLINE_URLS = ['/dashboard', '/habits', '/health', '/journal', '/chat']
 
 self.addEventListener('install', e => {
@@ -10,7 +11,7 @@ self.addEventListener('install', e => {
 self.addEventListener('activate', e => {
   e.waitUntil(
     caches.keys().then(keys =>
-      Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))
+      Promise.all(keys.filter(k => k !== CACHE && k !== STATIC_CACHE).map(k => caches.delete(k)))
     ).then(() => self.clients.claim())
   )
 })
@@ -21,6 +22,21 @@ self.addEventListener('fetch', e => {
 
   // API and auth requests: network only
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/auth/')) return
+
+  // Build assets have content hashes in their names and never change, so serve
+  // them from cache first: app launches and page switches skip the network
+  // for JS/CSS/fonts entirely after the first visit.
+  if (url.origin === self.location.origin && (url.pathname.startsWith('/_next/static/') || /^\/icon-.*\.png$/.test(url.pathname))) {
+    e.respondWith(
+      caches.open(STATIC_CACHE).then(cache =>
+        cache.match(e.request).then(hit => hit || fetch(e.request).then(res => {
+          if (res.ok) cache.put(e.request, res.clone())
+          return res
+        }))
+      )
+    )
+    return
+  }
 
   e.respondWith(
     fetch(e.request)
